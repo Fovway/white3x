@@ -83,3 +83,73 @@ sudo bash vk-cdn-setup.sh
 - Ручной сертификат CDN нужно продлевать и загружать в VK Cloud самостоятельно.
 - Учитывайте правила и стоимость трафика CDN.
 - Скрипт пока не прошёл полный тест установки на реальном VPS.
+
+## 6. Автоматическая публикация установщика через GitHub Actions
+
+Workflow [Publish white3x installer](.github/workflows/publish.yml) запускается при изменении `vk-cdn-setup.sh` или самого workflow в `main`, а также вручную. Он проверяет Bash, копирует только скрипт через SSH, сверяет SHA-256 и атомарно заменяет опубликованный файл. Репозиторий остаётся приватным; опубликованный скрипт будет общедоступным.
+
+### Подготовка веб-сервера (один раз)
+
+На сервере, который будет раздавать установщик, создайте отдельного пользователя без sudo и каталог для публикации:
+
+```bash
+sudo useradd -m -s /bin/bash white3x-deploy
+sudo install -d -m 0755 -o white3x-deploy -g white3x-deploy /var/www/white3x
+sudo install -d -m 0700 -o white3x-deploy -g white3x-deploy /home/white3x-deploy/.ssh
+```
+
+Если пользователь уже существует, пропустите `useradd` и проверьте его домашний каталог.
+
+На доверенном компьютере создайте отдельный ключ для GitHub Actions (без пароля, не перезаписывайте существующие ключи):
+
+```bash
+ssh-keygen -t ed25519 -N '' -f ~/.ssh/white3x_publish -C white3x-actions
+cat ~/.ssh/white3x_publish.pub
+```
+
+На веб-сервере добавьте публичный ключ в `/home/white3x-deploy/.ssh/authorized_keys` отдельной строкой с префиксом `restrict `, затем выставьте права:
+
+```bash
+sudoedit /home/white3x-deploy/.ssh/authorized_keys
+sudo chown white3x-deploy:white3x-deploy /home/white3x-deploy/.ssh/authorized_keys
+sudo chmod 600 /home/white3x-deploy/.ssh/authorized_keys
+```
+
+### Настройка GitHub
+
+Откройте [Settings → Secrets and variables → Actions](https://github.com/Fovway/white3x/settings/secrets/actions). В **Repository secrets** добавьте:
+
+| Secret | Значение |
+| --- | --- |
+| `DEPLOY_HOST` | IP или DNS-имя веб-сервера |
+| `DEPLOY_USER` | `white3x-deploy` |
+| `DEPLOY_SSH_KEY` | Содержимое приватного ключа `~/.ssh/white3x_publish` |
+| `DEPLOY_KNOWN_HOSTS` | Проверенная строка known_hosts для веб-сервера |
+
+Для `DEPLOY_KNOWN_HOSTS` получите публичный ключ SSH-сервера через доверенное подключение (`sudo cat /etc/ssh/ssh_host_ed25519_key.pub`). Используйте строку вида `ИМЯ_ИЛИ_IP ssh-ed25519 КЛЮЧ` с фактическим ключом сервера. Для нестандартного порта формат `[ИМЯ_ИЛИ_IP]:ПОРТ ssh-ed25519 КЛЮЧ`. Не отключайте проверку ключа хоста. Приватный ключ публикации вставляйте только в GitHub Secret.
+
+В **Variables** при необходимости задайте `DEPLOY_PORT` (по умолчанию `22`) и `DEPLOY_PATH` (по умолчанию `/var/www/white3x/white3x.sh`). Каталог должен уже существовать и быть доступен на запись пользователю публикации. Имя публикуемого файла — `white3x.sh`.
+
+### HTTPS и запуск
+
+Настройте свой публичный HTTPS-домен для раздачи файла. Например, в существующий HTTPS-блок `server` Nginx для `install.vline-secure.online` можно добавить:
+
+```nginx
+location = /white3x.sh {
+    alias /var/www/white3x/white3x.sh;
+    default_type text/plain;
+    add_header Cache-Control "no-cache";
+}
+```
+
+Если выбран другой путь публикации, измените `alias`. DNS и TLS для этого домена нужно настроить отдельно. Проверьте конфигурацию `sudo nginx -t` и только затем выполните `sudo systemctl reload nginx`.
+
+Откройте [Actions](https://github.com/Fovway/white3x/actions), выберите **Publish white3x installer → Run workflow → main**. До заполнения секретов публикация завершится ошибкой.
+
+Когда workflow успешно завершится и публичный HTTPS-адрес будет настроен, установка на другом VPS:
+
+```bash
+curl -fsSL https://install.vline-secure.online/white3x.sh -o white3x.sh && bash -n white3x.sh && sudo bash white3x.sh
+```
+
+Перед запуском от root рекомендуется проверить скачанный код. Замените пример домена фактическим адресом раздачи. Workflow не устанавливает Nginx на веб-сервер и не создаёт DNS или сертификаты.
