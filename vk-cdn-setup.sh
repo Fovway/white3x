@@ -93,7 +93,7 @@ cat <<EOF
   curl -v --max-time 10 https://$ORIGIN$XPATH/
   curl -v --max-time 10 https://$CDN/
   curl -v --max-time 10 https://$CDN$XPATH/
-Корень: HTTP 200 и OK. Обычный запрос XHTTP: обычно 400 с x-padding.
+Корень: HTTP 200 и OK либо существующая страница KIT. Обычный запрос XHTTP: обычно 400 с x-padding.
 Это не проверка полноценного VPN. Импортируйте конфиг в клиент и проверьте
 реальный трафик. Не отключайте проверку TLS. При чередовании HTTP 200 и
 TLS-ошибок на CDN не переделывайте работающий origin: проверяйте CDN.
@@ -165,6 +165,131 @@ for enabled, listen, proto, raw in rows:
 PYDB
 }
 
+# Поддержка существующей заглушки 3X-UI KIT без изменения SNI и REALITY.
+kit_cover() {
+    python3 - "$@" <<'PYKIT'
+import pathlib, re, sys
+mode, filename, name, port, path = sys.argv[1:]
+p = pathlib.Path(filename)
+if p.is_symlink() or not p.is_file():
+    sys.exit('KIT: ожидается обычный файл конфигурации.')
+t = p.read_text()
+if '3X-UI KIT' not in t:
+    sys.exit('KIT: неизвестный формат файла.')
+# Поддерживаем только известный формат KIT: server и его закрывающая
+# скобка в начале строки, вложенные location имеют отступы.
+blocks = list(re.finditer(r'(?ms)^server[ \t]*\{[ \t]*\n(.*?)^\}[ \t]*(?=\n|$)', t))
+matches = []
+for m in blocks:
+    names = re.findall(r'(?m)^[ \t]*server_name[ \t]+([^;]+);', m[1])
+    if any(name in n.split() for n in names):
+        matches.append((m, names))
+if not matches:
+    if mode == 'inspect': sys.exit(0)
+    sys.exit('KIT: заглушка не найдена.')
+if len(matches) != 1:
+    sys.exit('KIT: найдено несколько подходящих server.')
+m, names = matches[0]
+if names != [name]:
+    sys.exit('KIT: server_name должен содержать только указанный домен.')
+block = m[1]
+listeners = re.findall(r'(?m)^[ \t]*listen[ \t]+([^;]+);', block)
+if len(listeners) != 1:
+    sys.exit('KIT: ожидался единственный локальный HTTPS-listen.')
+lm = re.fullmatch(r'127\.0\.0\.1:(\d+)\s+ssl(?:\s+http2)?', listeners[0].strip())
+if not lm:
+    sys.exit('KIT: неподдерживаемый listener заглушки (ожидается HTTPS без PROXY protocol).')
+inner = lm[1]
+if int(inner) == int(port):
+    sys.exit('KIT: порт Inbound совпадает с портом заглушки.')
+cert = re.findall(r'(?m)^[ \t]*ssl_certificate[ \t]+(/[^;\s]+);', block)
+key = re.findall(r'(?m)^[ \t]*ssl_certificate_key[ \t]+(/[^;\s]+);', block)
+if len(cert) != 1 or len(key) != 1:
+    sys.exit('KIT: не найден единственный сертификат и ключ заглушки.')
+begin = '    # BEGIN white3x managed location'
+end = '    # END white3x managed location'
+managed = re.compile(r'(?ms)^'+re.escape(begin)+r'\n.*?^'+re.escape(end)+r'\n')
+old = managed.findall(block)
+if len(old) > 1 or block.count(begin) != len(old) or block.count(end) != len(old):
+    sys.exit('KIT: повреждены маркеры white3x.')
+clean = managed.sub('', block)
+# Не заменяем чужие location и не перехватываем существующие маршруты.
+for loc in re.findall(r'(?m)^[ \t]*location[ \t]+([^{\n]+)\{', clean):
+    loc = loc.strip()
+    if loc == '/':
+        continue
+    parts = loc.split()
+    if len(parts) == 1 or (len(parts) == 2 and parts[0] in ('=', '^~')):
+        other = parts[-1]
+        if other.startswith('@'):
+            continue
+        if not other.startswith('/') or path.startswith(other) or other.startswith(path):
+            sys.exit('KIT: конфликт существующего location: '+loc)
+    else:
+        sys.exit('KIT: нестандартный location, требуется ручная проверка: '+loc)
+if mode == 'inspect':
+    print(inner, cert[0], key[0], sep='\n')
+    sys.exit(0)
+if mode != 'write':
+    sys.exit('KIT: неизвестная операция.')
+if not re.fullmatch(r'[0-9]+',port) or not re.fullmatch(r'/[A-Za-z0-9_/-]+',path):
+    sys.exit('KIT: неверный порт или путь.')
+snippet = f'''{begin}
+    location {path} {{
+        proxy_pass http://127.0.0.1:{port};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        add_header Cache-Control "no-store" always;
+    }}
+{end}
+'''
+# Оставляем весь исходный server, listener, сертификат и location /.
+p.write_text(t[:m.start(1)] + clean + snippet + t[m.end(1):])
+PYKIT
+}
+
+prepare_kit_cover() {
+    local kit=$1 inner=$2 cert=$3 key=$4 local_listener before direct after direct_after
+    check_cert "$cert" "$ORIGIN" && [[ -s $key ]] || die 'Сертификат KIT отсутствует, истекает или не подходит домену. Обновите его средствами KIT.'
+    [[ -n $(listen "$inner") ]] || die "Заглушка KIT не слушает порт $inner."
+    local_listener=$(listen "$PORT")
+    if [[ -n $local_listener ]]; then
+        grep -Eq "127\.0\.0\.1:$PORT[[:space:]]" <<< "$local_listener" && ! grep -vE "127\.0\.0\.1:$PORT[[:space:]].*xray" <<< "$local_listener" | grep -q . || die "Порт $PORT занят другим процессом или открыт наружу: $local_listener"
+        yesno 'Это именно отдельный Inbound VK CDN?' || die 'Выберите другой порт.'
+    fi
+    # Проверяем текущий HTTPS до изменений: публичный listener и сама
+    # заглушка должны возвращать одинаковую страницу с валидным TLS.
+    before=$(curl --noproxy '*' -fsS --max-time 10 --resolve "$ORIGIN:443:127.0.0.1" "https://$ORIGIN/" | sha256sum) || die 'Текущая HTTPS-заглушка через 443 недоступна. Маршрут REALITY не изменён.'
+    direct=$(curl --noproxy '*' -fsS --max-time 10 --connect-to "$ORIGIN:443:127.0.0.1:$inner" "https://$ORIGIN/" | sha256sum) || die 'Локальная HTTPS-заглушка KIT недоступна.'
+    [[ $before == "$direct" ]] || die 'На 443 открывается другая страница. Не меняем SNI/REALITY автоматически.'
+    say "Используем существующую заглушку KIT: $ORIGIN, порт $inner и сертификат $cert. Маршруты SNI не изменяются."
+    yesno "Добавить обработчик $XPATH в существующий server KIT?" || die 'Отменено.'
+    BACKUP=$(mktemp -d /root/vline-nginx-backup.XXXXXXXX)
+    cp -a /etc/nginx/. "$BACKUP/"
+    TOUCH=("$kit")
+    TX=1; trap rollback EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+    kit_cover write "$kit" "$ORIGIN" "$PORT" "$XPATH" || die 'Не удалось добавить location KIT.'
+    nginx -t; systemctl reload nginx
+    after=$(curl --noproxy '*' -fsS --max-time 10 --resolve "$ORIGIN:443:127.0.0.1" "https://$ORIGIN/" | sha256sum) || die 'HTTPS-проверка после изменения не прошла.'
+    direct_after=$(curl --noproxy '*' -fsS --max-time 10 --connect-to "$ORIGIN:443:127.0.0.1:$inner" "https://$ORIGIN/" | sha256sum) || die 'Локальная HTTPS-проверка после изменения не прошла.'
+    [[ $before == "$after" && $direct == "$direct_after" ]] || die 'Содержимое заглушки изменилось.'
+    TX=0; trap - EXIT INT TERM
+    say "Заглушка сохранена. Резервная копия: $BACKUP"
+    say 'Повторный запуск 3X-UI KIT может перезаписать kit.conf. Тогда снова запустите white3x. Продление исходного сертификата остаётся за KIT.'
+    inspect_inbound
+    if [[ -n $(listen "$PORT") ]]; then
+        probe "http://127.0.0.1:$PORT$XPATH/" || true
+        probe "https://$ORIGIN$XPATH/" || true
+    else say 'Inbound ещё не запущен. Создайте его по инструкции ниже.'; fi
+    guide
+    say 'Настройка Nginx завершена. Работу REALITY и CDN проверьте клиентом.'
+}
+
 prepare() {
     root_only; inputs
     say 'Проверяем систему.'
@@ -194,6 +319,29 @@ PY
         [[ -f $stream && ! -L $stream ]] || die 'Необычный kit-stream.conf.'
         grep -Eq '^[[:space:]]*proxy_protocol[[:space:]]+on;' "$stream" || die 'KIT использует неизвестную схему PROXY protocol.'
         grep -Eq '^[[:space:]]*ssl_preread[[:space:]]+on;' "$stream" || die 'KIT не использует ssl_preread.'
+        local kit=/etc/nginx/conf.d/kit.conf cover_info
+        if [[ -f $kit && $nginx_dump == *"# configuration file $kit:"* ]]; then
+            cover_info=$(kit_cover inspect "$kit" "$ORIGIN" "$PORT" "$XPATH") || die 'Не удалось безопасно использовать существующую заглушку KIT.'
+            if [[ -n $cover_info ]]; then
+                local -a cover
+                mapfile -t cover <<< "$cover_info"
+                [[ ${#cover[@]} == 3 ]] || die 'Неверные параметры заглушки KIT.'
+                # Не допускаем второй server_name в других конфигурациях.
+                python3 - "$ORIGIN" "$kit" 3<<<"$nginx_dump" <<'PYCONFLICT' || die 'Домен также используется в другой конфигурации Nginx.'
+import os,re,sys
+name,kit=sys.argv[1:]; current=''
+for line in os.fdopen(3):
+    m=re.match(r'# configuration file (.*):\s*$',line)
+    if m: current=m[1]; continue
+    if current==kit: continue
+    m=re.search(r'^\s*server_name\s+([^;]+);',line)
+    if m and name in m[1].split():
+        sys.exit('Конфликт: '+current)
+PYCONFLICT
+                prepare_kit_cover "$kit" "${cover[0]}" "${cover[1]}" "${cover[2]}"
+                return
+            fi
+        fi
         inner=$(ask 'Внутренний HTTPS-порт Nginx (KIT)' 10447); port_ok "$inner" || die 'Некорректный порт.'; inner=$((10#$inner))
         [[ $inner != "$PORT" ]] || die 'Порты Nginx и Xray должны различаться.'
     elif grep -Eq '^[[:space:]]*stream[[:space:]]*\{' <<< "$nginx_dump"; then
